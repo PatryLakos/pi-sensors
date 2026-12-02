@@ -1,4 +1,4 @@
-import os, io, json, time, shutil, subprocess, threading, datetime
+import os, io, glob, json, time, shutil, subprocess, threading, datetime
 import urllib.request, urllib.parse, urllib.error
 from zoneinfo import ZoneInfo
 import telebot
@@ -19,6 +19,8 @@ ROOM_T = Gauge("room_temperature_celsius", "Temperatura w pokoju")
 ROOM_H = Gauge("room_humidity_percent", "Wilgotnosc w pokoju")
 ROOM_P = Gauge("room_pressure_hpa", "Cisnienie atmosferyczne")
 SENSOR_UP = Gauge("room_sensor_up", "1 gdy odczyt czujnika sie udal")
+OUT_T = Gauge("outdoor_temperature_celsius", "Temperatura na zewnatrz (DS18B20)")
+OUT_UP = Gauge("outdoor_sensor_up", "1 gdy odczyt czujnika zewnetrznego sie udal")
 CPU_T = Gauge("pi_cpu_temperature_celsius", "Temperatura procesora Pi")
 MOTION_TOTAL = Counter("motion_events_total", "Liczba wykryc ruchu")
 MOTION_ACTIVE = Gauge("motion_active", "1 gdy czujnik widzi ruch")
@@ -79,6 +81,23 @@ def read_climate():
         finally:
             bus.close()
 
+# --- Czujnik na zewnatrz (DS18B20 na 1-Wire, GPIO4 / pin 7) ---
+def read_outdoor():
+    """Zwraca temperature na zewnatrz albo None, gdy czujnika nie ma lub odczyt jest zly."""
+    devices = glob.glob("/sys/bus/w1/devices/28-*/w1_slave")
+    if not devices:
+        return None
+    for _ in range(3):                       # do 3 prob przy zakloceniach na kablu
+        with open(devices[0]) as f:
+            lines = f.read().splitlines()
+        if len(lines) == 2 and lines[0].strip().endswith("YES") and "t=" in lines[1]:
+            t = int(lines[1].split("t=")[1]) / 1000
+            # 85.0 to wartosc "po resecie", a nie prawdziwy pomiar
+            if -55 <= t <= 125 and t != 85.0:
+                return t
+        time.sleep(0.5)
+    return None
+
 def read_cpu_temp():
     with open("/sys/class/thermal/thermal_zone0/temp") as f:
         return int(f.read()) / 1000
@@ -95,6 +114,15 @@ def metrics_loop():
             SENSOR_UP.set(1)
         except Exception:
             SENSOR_UP.set(0)
+        try:
+            out = read_outdoor()
+            if out is not None:
+                OUT_T.set(out)
+                OUT_UP.set(1)
+            else:
+                OUT_UP.set(0)
+        except Exception:
+            OUT_UP.set(0)
         try:
             CPU_T.set(read_cpu_temp())
         except Exception:
@@ -150,7 +178,7 @@ def status_text():
 HELP_TEXT = """📖 Wszystkie komendy
 
 🌡 Pomiary
-/temp – temperatura, wilgotność i ciśnienie teraz
+/temp – temperatura w pokoju i na zewnątrz, wilgotność, ciśnienie
 /status – stan Raspberry Pi (CPU, RAM, karta, zasilanie)
 
 📈 Wykresy
@@ -216,18 +244,31 @@ def status(m):
 def temp(m):
     if m.chat.id != CHAT_ID:
         return
+    lines = []
+    t = None
     try:
         t, p, h = read_climate()
-        msg = f"🌡 {t:.1f} °C\n🧭 {p:.0f} hPa"
+        lines.append(f"🏠 Pokój: {t:.1f} °C")
         if h is not None:
-            msg += f"\n💧 {h:.0f} %"
-        bot.reply_to(m, msg)
+            lines.append(f"💧 Wilgotność: {h:.0f} %")
+        lines.append(f"🧭 Ciśnienie: {p:.0f} hPa")
     except Exception as e:
-        bot.reply_to(m, f"⚠️ Blad czujnika: {e}")
+        lines.append(f"⚠️ Błąd czujnika w pokoju: {e}")
+    try:
+        out = read_outdoor()
+    except Exception:
+        out = None
+    if out is not None:
+        lines.append(f"🌳 Na zewnątrz: {out:.1f} °C")
+        if t is not None:
+            lines.append(f"↕️ Różnica: {t - out:.1f} °C")
+    bot.reply_to(m, "\n".join(lines))
+
 # --- Wykresy na Telegram (/wykres) ---
 # (tytul, metryka, jednostka, min. margines skali, miejsca po przecinku, sensowny zakres)
 CHARTS = [
     ("Temperatura w pokoju", "room_temperature_celsius", "°C", 0.2, 1, (-10, 50)),
+    ("Temperatura na zewnątrz", "outdoor_temperature_celsius", "°C", 0.5, 1, (-55, 60)),
     ("Wilgotność", "room_humidity_percent", "%", 1, 0, (0, 100)),
     ("Ciśnienie", "room_pressure_hpa", "hPa", 1, 0, (900, 1100)),
     ("Temperatura CPU", "pi_cpu_temperature_celsius", "°C", 0.5, 1, (0, 100)),
@@ -288,7 +329,7 @@ def make_chart(days):
     import matplotlib.dates as mdates
     from matplotlib.ticker import MaxNLocator, AutoMinorLocator, ScalarFormatter
 
-    fig, axes = plt.subplots(len(CHARTS), 1, figsize=(9, 13), sharex=True)
+    fig, axes = plt.subplots(len(CHARTS), 1, figsize=(9, 16), sharex=True)
     for ax, (title, q, unit, step, dec, (lo, hi)) in zip(axes, CHARTS):
         x, y = prom_range(q, days)
         # odrzucamy bledne odczyty (np. 740 hPa), zeby nie psuly skali
@@ -373,6 +414,10 @@ def morning_report(hours=NIGHT_HOURS):
     t_now = prom_query(f"last_over_time({temp}[5m:30s])")
     h_avg = prom_query(f"avg_over_time({hum}{w})")
     h_max = prom_query(f"max_over_time({hum}{w})")
+    outd = "(outdoor_temperature_celsius > -55 < 60)"
+    o_min = prom_query(f"min_over_time({outd}{w})")
+    o_max = prom_query(f"max_over_time({outd}{w})")
+    o_now = prom_query(f"last_over_time({outd}[5m:30s])")
     moves = prom_query(f"sum(increase(motion_events_total[{hours}h]))")
     moves = round(moves) if moves is not None else None
 
@@ -385,6 +430,9 @@ def morning_report(hours=NIGHT_HOURS):
         f"     teraz {fmt(t_now)}",
         f"💧 Wilgotnosc: srednio {fmt(h_avg, 0, ' %')}, max {fmt(h_max, 0, ' %')}",
     ]
+    if o_min is not None:
+        lines.append(f"🌳 Na zewnatrz: min {fmt(o_min)}, max {fmt(o_max)}")
+        lines.append(f"     teraz {fmt(o_now)}")
     if moves is None:
         lines.append("🚶 Ruch: brak danych")
     elif moves == 0:
@@ -393,6 +441,8 @@ def morning_report(hours=NIGHT_HOURS):
         lines.append(f"🚶 Ruch w pokoju: {moves} razy")
     if h_max is not None and h_max > 60:
         lines.append("\n💡 Wysoka wilgotnosc - przewietrz pokoj.")
+    if o_min is not None and o_min <= 0:
+        lines.append("\n❄️ W nocy byl mroz - uwazaj na oblodzenie.")
     if t_min is not None and t_min < 17:
         lines.append("\n🥶 W nocy bylo zimno - sprawdz okno albo grzejnik.")
     return "\n".join(lines)
@@ -420,6 +470,9 @@ def weekly_summary():
     t_avg, t_avg_prev = week_stat("avg_over_time", temp), week_stat("avg_over_time", temp, ago=True)
     t_min, t_max = week_stat("min_over_time", temp), week_stat("max_over_time", temp)
     h_avg, h_avg_prev = week_stat("avg_over_time", hum), week_stat("avg_over_time", hum, ago=True)
+    outd = "(outdoor_temperature_celsius > -55 < 60)"
+    o_avg, o_avg_prev = week_stat("avg_over_time", outd), week_stat("avg_over_time", outd, ago=True)
+    o_min, o_max = week_stat("min_over_time", outd), week_stat("max_over_time", outd)
     moves = prom_query("sum(increase(motion_events_total[7d]))")
     moves_prev = prom_query("sum(increase(motion_events_total[7d] offset 7d))")
 
@@ -429,6 +482,10 @@ def weekly_summary():
     lines.append(f"     min {fmt(t_min)}, max {fmt(t_max)}")
     lines.append(f"💧 Wilgotnosc: srednio {fmt(h_avg, 0, ' %')}"
                  + compare(h_avg, h_avg_prev, " pkt %", 0, "wyzej", "nizej"))
+    if o_avg is not None:
+        lines.append(f"🌳 Na zewnatrz: srednio {fmt(o_avg)}"
+                     + compare(o_avg, o_avg_prev, " °C", 1, "cieplej", "chlodniej"))
+        lines.append(f"     min {fmt(o_min)}, max {fmt(o_max)}")
 
     if moves is None:
         lines.append("🚶 Ruch: brak danych")

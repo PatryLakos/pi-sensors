@@ -9,6 +9,7 @@ The goal was to treat a tiny edge device the same way you would treat a producti
 ## Features
 
 - **Room monitoring**: temperature, humidity and pressure (BME280), motion detection (HC-SR501 PIR)
+- **Outdoor temperature**: waterproof DS18B20 probe outside the window (1-Wire), compared with the room in `/temp`, charts and reports
 - **Telegram bot**:
   - instant motion notifications (rate-limited, can be muted remotely)
   - on-demand readings, Raspberry Pi health status and charts rendered as images
@@ -28,6 +29,7 @@ flowchart LR
     subgraph Pi["Raspberry Pi 3 A+"]
         PIR["HC-SR501<br/>motion (GPIO17)"] --> BOT
         BME["BME280<br/>temp / humidity / pressure (I2C)"] --> BOT
+        DS["DS18B20<br/>outdoor temp (1-Wire)"] --> BOT
         BOT["sensors-bot<br/>(Python, systemd)"] -- ":8000/metrics" --> PROM["Prometheus<br/>30d retention"]
         NODE["node_exporter"] -- ":9100/metrics" --> PROM
         TIMER["pi-sensors-update<br/>(systemd timer, every 2 min)"]
@@ -65,6 +67,7 @@ The Pi never accepts inbound connections for deployment. It only pulls, the same
 | Raspberry Pi 3 Model A+ | 512 MB RAM, Wi-Fi, Raspberry Pi OS Lite 64-bit |
 | BME280 module (GY-BMEP) | I2C address `0x76`; temperature, humidity, pressure |
 | HC-SR501 PIR sensor | digital output, ~110° field of view, 3–7 m range |
+| DS18B20 waterproof probe (3 m cable) + screw-terminal adapter | 1-Wire on GPIO4; the adapter provides the 4.7 kΩ pull-up |
 | Female-female jumper wires | |
 
 ### Wiring
@@ -78,6 +81,9 @@ The Pi never accepts inbound connections for deployment. It only pulls, the same
 | BME280 **SDA** | pin 3 (GPIO2 / SDA) |
 | BME280 **SCL** | pin 5 (GPIO3 / SCL) |
 | BME280 **GND** | pin 9 (GND) |
+| DS18B20 adapter **VCC** | pin 17 (3.3V) |
+| DS18B20 adapter **DAT** | pin 7 (GPIO4, 1-Wire) |
+| DS18B20 adapter **GND** | pin 14 (GND) |
 
 The bot detects at runtime whether the I2C sensor is a BME280 (chip ID `0x60`, with humidity) or a BMP280 (`0x58`, without humidity), since modules sold as either are often mixed up.
 
@@ -88,7 +94,7 @@ The bot detects at runtime whether the I2C sensor is a BME280 (chip ID `0x60`, w
 | Command | Description |
 |---|---|
 | `/help` | List all commands |
-| `/temp` | Current temperature, humidity and pressure |
+| `/temp` | Current room temperature, humidity, pressure, outdoor temperature and the indoor/outdoor difference |
 | `/status` | Raspberry Pi health: CPU temperature, load, RAM, SD card usage, uptime, power supply (undervoltage) and motion-alert state |
 | `/wykres [days]` | Chart image of temperature, humidity, pressure and CPU temperature (default 7 days, max 30) |
 | `/raport [hours]` | Report for the last N hours (default 10, same as the morning report) |
@@ -116,13 +122,15 @@ Exposed by the bot on `localhost:8000/metrics` (scraped every 30 s):
 | `room_humidity_percent` | gauge | Room humidity |
 | `room_pressure_hpa` | gauge | Atmospheric pressure |
 | `room_sensor_up` | gauge | `1` if the last sensor read succeeded |
+| `outdoor_temperature_celsius` | gauge | Outdoor temperature (DS18B20) |
+| `outdoor_sensor_up` | gauge | `1` if the last outdoor read succeeded |
 | `pi_cpu_temperature_celsius` | gauge | Raspberry Pi CPU temperature |
 | `motion_events_total` | counter | Number of motion detections |
 | `motion_active` | gauge | `1` while the PIR reports motion |
 
 System metrics (CPU, memory, filesystem) come from `node_exporter`.
 
-The Grafana dashboard (`grafana/dashboard.json`) contains current values, 24h history, motion events per 10 minutes, a minute-by-minute motion timeline and Pi health panels. Implausible sensor values (e.g. a pressure outside 900–1100 hPa caused by a bad I2C read) are filtered out of reports and charts.
+The Grafana dashboard (`grafana/dashboard.json`) contains current values, 24h history, motion events per 10 minutes, a minute-by-minute motion timeline and Pi health panels. Implausible sensor values (e.g. a pressure outside 900–1100 hPa caused by a bad I2C read, or the DS18B20 power-on value of 85 °C) are filtered out of reports and charts.
 
 ---
 
@@ -151,6 +159,7 @@ Flash **Raspberry Pi OS Lite (64-bit)** with Raspberry Pi Imager. In the setting
 ```bash
 sudo apt update && sudo apt full-upgrade -y
 sudo raspi-config nonint do_i2c 0
+sudo raspi-config nonint do_onewire 0
 sudo apt install -y git i2c-tools python3-venv python3-gpiozero python3-matplotlib prometheus
 ```
 
@@ -294,7 +303,7 @@ Disable key expiry for the Pi in the Tailscale admin console so access does not 
 
 ## Tech stack
 
-**Hardware:** Raspberry Pi 3 A+, BME280, HC-SR501
+**Hardware:** Raspberry Pi 3 A+, BME280, DS18B20, HC-SR501
 **Software:** Python 3.13, pyTelegramBotAPI, gpiozero, smbus2, prometheus-client, matplotlib
 **Infrastructure:** systemd, Prometheus, node_exporter, Grafana Cloud, Tailscale
 **CI/CD:** GitHub Actions, ruff, pull-based deployment gated on CI status
