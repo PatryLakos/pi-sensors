@@ -1,5 +1,6 @@
 import os, io, glob, json, time, shutil, subprocess, threading, datetime
 import urllib.request, urllib.parse, urllib.error
+from collections import deque
 from zoneinfo import ZoneInfo
 import telebot
 from gpiozero import MotionSensor
@@ -44,9 +45,12 @@ monitoring = load_monitor()
 # --- Czujnik ruchu (HC-SR501 na GPIO17) ---
 pir = MotionSensor(17)
 last = 0
+BOT_START = time.time()
+motion_log = deque(maxlen=500)   # czasy ostatnich wykryc (do komendy /ruch)
 
 def on_motion():
     global last
+    motion_log.append(time.time())
     MOTION_TOTAL.inc()
     MOTION_ACTIVE.set(1)
     if not monitoring:
@@ -195,6 +199,7 @@ HELP_TEXT = """📖 Wszystkie komendy
 🚶 Czujnik ruchu
 /monitor_on – włącz powiadomienia o ruchu
 /monitor_off – wyłącz powiadomienia o ruchu
+/ruch – ile czasu temu był ostatni ruch i ostatnie wykrycia
 
 ⚙️ Inne
 /ping – sprawdź, czy bot działa
@@ -570,6 +575,39 @@ def tydzien(m):
         send_weekly()
     except Exception as e:
         bot.reply_to(m, f"⚠️ Nie udalo sie zrobic podsumowania: {e}")
+
+# --- Kiedy byl ostatni ruch (/ruch) ---
+def ago(sec):
+    sec = int(sec)
+    if sec < 60:
+        return f"{sec} s"
+    if sec < 3600:
+        return f"{sec // 60} min {sec % 60} s"
+    return f"{sec // 3600} h {sec % 3600 // 60} min"
+
+def hhmmss(ts):
+    return datetime.datetime.fromtimestamp(ts, TZ).strftime("%H:%M:%S")
+
+@bot.message_handler(commands=["ruch"])
+def ruch(m):
+    if m.chat.id != CHAT_ID:
+        return
+    now = time.time()
+    lines = []
+    if pir.motion_detected:
+        lines.append("🔴 Czujnik widzi ruch w tej chwili")
+    if not motion_log:
+        lines.append(f"🚶 Od startu bota ({hhmmss(BOT_START)}) nie wykryto ruchu")
+    else:
+        lastm = motion_log[-1]
+        lines.append(f"🚶 Ostatni ruch: {ago(now - lastm)} temu ({hhmmss(lastm)})")
+        n10 = sum(1 for t in motion_log if now - t <= 600)
+        n60 = sum(1 for t in motion_log if now - t <= 3600)
+        lines.append(f"📊 Wykrycia: {n10} w ostatnich 10 min, {n60} w ostatniej godzinie")
+        recent = [hhmmss(t) for t in list(motion_log)[-5:]][::-1]
+        lines.append("🕒 Ostatnie: " + ", ".join(recent))
+    lines.append("🔔 Powiadomienia wlaczone" if monitoring else "🔕 Powiadomienia wylaczone")
+    bot.reply_to(m, "\n".join(lines))
 
 # --- Start ---
 start_http_server(8000, addr="127.0.0.1")   # metryki pod http://localhost:8000/metrics
